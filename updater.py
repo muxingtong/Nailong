@@ -24,6 +24,7 @@
 · 版本号严格解析，远端版本不高于本地就不做任何事
 """
 
+import base64
 import io
 import json
 import os
@@ -42,14 +43,18 @@ import zipfile
 DEFAULT_REPO = "muxingtong/Nailong"
 DEFAULT_BRANCH = "main"
 
-# 取 version.py 的地址（按顺序尝试，前面的不通就换下一个）
-# 说明：raw.githubusercontent.com 在国内经常连不上，而 github.com/xxx/raw/ 会 302 过去，
-# 走 github.com 主域反而更容易通，所以把它放在第一位。
+# 取 version.py 的方式（按顺序尝试，前面的不通就换下一个）
+#
+# 为什么要用 API：raw.githubusercontent.com 国内常连不上，而 github.com/xxx/raw/
+# 会 302 到 raw，且 CDN 有约 5 分钟缓存 —— 刚发版时会读到旧版本号，造成
+# 「检查不到更新」。api.github.com 是实时的，所以放第一位。
+# 未登录的 API 每小时 60 次限额，每 6 小时查一次完全够用。
+API_VERSION_URL = ("https://api.github.com/repos/{repo}/contents/version.py?ref={branch}")
 VERSION_URLS = (
     "https://github.com/{repo}/raw/{branch}/version.py",
     "https://raw.githubusercontent.com/{repo}/{branch}/version.py",
 )
-# 取分支 zip 的地址
+# 取分支 zip 的地址（github.com/archive 会 302 到 codeload，两条路都留着）
 ZIP_URLS = (
     "https://github.com/{repo}/archive/refs/heads/{branch}.zip",
     "https://codeload.github.com/{repo}/zip/refs/heads/{branch}",
@@ -72,7 +77,7 @@ WHITELIST_FILES = {
 }
 WHITELIST_DIRS = ("assets",)          # 目录内文件允许更新（立绘素材）
 ALLOWED_HOSTS = ("github.com", "raw.githubusercontent.com", "codeload.github.com",
-                 "objects.githubusercontent.com")
+                 "objects.githubusercontent.com", "api.github.com")
 
 USER_AGENT = "NailongDesktopPet-Updater/1.0"
 BACKUP_PREFIX = "_backup_v"
@@ -149,8 +154,37 @@ def _open(url, timeout=12):
 
 
 def fetch_remote_version(repo=DEFAULT_REPO, branch=DEFAULT_BRANCH, timeout=12):
-    """读取远端 version.py 里的版本号。多个通道依次尝试，全部失败才报错。"""
+    """读取远端 version.py 里的版本号。
+
+    先走 API（实时、不受 CDN 缓存影响），失败再退回 raw 通道。
+    多个通道依次尝试，全部失败才报错。
+    """
     errors = []
+
+    # 通道 0：GitHub API（返回 JSON，内容 base64）
+    url = API_VERSION_URL.format(repo=repo, branch=branch)
+    try:
+        with _open(url, timeout) as resp:
+            raw = resp.read()
+        info = json.loads(raw.decode("utf-8", "replace"))
+        content = info.get("content") or ""
+        if info.get("encoding") == "base64" and content:
+            text = base64.b64decode(content).decode("utf-8", "replace")
+        else:
+            text = content
+        return read_version_from_source(text)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise UpdateError("远端仓库或 version.py 不存在（404）")
+        errors.append("API HTTP %d" % e.code)
+    except UpdateError:
+        raise
+    except urllib.error.URLError as e:
+        errors.append("API %s" % (getattr(e, "reason", e),))
+    except Exception as e:
+        errors.append("API %s" % (e,))
+
+    # 通道 1/2：raw
     for tmpl in VERSION_URLS:
         url = tmpl.format(repo=repo, branch=branch)
         try:
@@ -366,12 +400,19 @@ def check(base_dir, repo=DEFAULT_REPO, branch=DEFAULT_BRANCH, timeout=12):
 
 def download_and_apply(base_dir, remote_version, repo=DEFAULT_REPO,
                        branch=DEFAULT_BRANCH, timeout=40):
-    """下载并应用更新。返回 apply_package 的结果。"""
+    """下载并应用更新。返回 apply_package 的结果。
+
+    注意：zip 下载走 CDN，可能比 API 读到的版本慢几分钟。所以这里不要求
+    包内版本「等于」远端声明，只要「高于本地」就应用 —— 否则刚发版时会因为
+    缓存对不上而一直更新失败。
+    """
     local = local_version(base_dir)
     data = download_zip(repo, branch, timeout)
-    ver, _files = verify_package(data, expect_version=remote_version)
+    ver, _files = verify_package(data)          # 只校验包结构，版本以包内为准
     if local is not None and not is_newer(ver, local):
-        raise UpdateError("更新包版本 %s 不高于本地 %s，已跳过" % (ver, local))
+        raise UpdateError(
+            "更新包版本 %s 不高于本地 %s，已跳过（可能是下载缓存，稍后再试）"
+            % (ver, local))
     result = apply_package(data, base_dir, old_version=local, backup=True)
     write_marker(base_dir, local, result["version"])
     return result

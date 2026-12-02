@@ -42,8 +42,21 @@ import zipfile
 DEFAULT_REPO = "muxingtong/Nailong"
 DEFAULT_BRANCH = "main"
 
-RAW_VERSION_URL = "https://raw.githubusercontent.com/{repo}/{branch}/version.py"
-ZIP_URL = "https://codeload.github.com/{repo}/zip/refs/heads/{branch}"
+# 取 version.py 的地址（按顺序尝试，前面的不通就换下一个）
+# 说明：raw.githubusercontent.com 在国内经常连不上，而 github.com/xxx/raw/ 会 302 过去，
+# 走 github.com 主域反而更容易通，所以把它放在第一位。
+VERSION_URLS = (
+    "https://github.com/{repo}/raw/{branch}/version.py",
+    "https://raw.githubusercontent.com/{repo}/{branch}/version.py",
+)
+# 取分支 zip 的地址
+ZIP_URLS = (
+    "https://github.com/{repo}/archive/refs/heads/{branch}.zip",
+    "https://codeload.github.com/{repo}/zip/refs/heads/{branch}",
+)
+# 兼容旧名字（测试脚本会改写这两个变量）
+RAW_VERSION_URL = VERSION_URLS[0]
+ZIP_URL = ZIP_URLS[0]
 
 # 允许被更新覆盖的文件（相对路径）。config.json 不在其中 —— 用户数据不能被覆盖。
 WHITELIST_FILES = {
@@ -136,50 +149,59 @@ def _open(url, timeout=12):
 
 
 def fetch_remote_version(repo=DEFAULT_REPO, branch=DEFAULT_BRANCH, timeout=12):
-    """读取远端 version.py 里的版本号。"""
-    url = RAW_VERSION_URL.format(repo=repo, branch=branch)
-    try:
-        with _open(url, timeout) as resp:
-            raw = resp.read()
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            raise UpdateError("远端仓库或 version.py 不存在（404）")
-        raise UpdateError("获取版本失败：HTTP %d" % e.code)
-    except urllib.error.URLError as e:
-        raise UpdateError("网络不可用：%s" % (getattr(e, "reason", e),))
-    except Exception as e:
-        raise UpdateError("获取版本失败：%s" % (e,))
-    return read_version_from_source(raw.decode("utf-8", "replace"))
+    """读取远端 version.py 里的版本号。多个通道依次尝试，全部失败才报错。"""
+    errors = []
+    for tmpl in VERSION_URLS:
+        url = tmpl.format(repo=repo, branch=branch)
+        try:
+            with _open(url, timeout) as resp:
+                raw = resp.read()
+            return read_version_from_source(raw.decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise UpdateError("远端仓库或 version.py 不存在（404）")
+            errors.append("HTTP %d" % e.code)
+        except UpdateError:
+            raise
+        except urllib.error.URLError as e:
+            errors.append(str(getattr(e, "reason", e)))
+        except Exception as e:
+            errors.append(str(e))
+    raise UpdateError("获取版本失败：%s" % ("；".join(errors) or "未知原因"))
 
 
 def download_zip(repo=DEFAULT_REPO, branch=DEFAULT_BRANCH, timeout=40,
                  max_bytes=60 * 1024 * 1024):
     """下载分支 zip，返回内存中的字节。带体积上限，防止意外大文件。"""
-    url = ZIP_URL.format(repo=repo, branch=branch)
-    try:
-        with _open(url, timeout) as resp:
-            buf = io.BytesIO()
-            total = 0
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise UpdateError("更新包过大（> %d MB），已中止" % (max_bytes // 1048576))
-                buf.write(chunk)
-            data = buf.getvalue()
-    except UpdateError:
-        raise
-    except urllib.error.HTTPError as e:
-        raise UpdateError("下载更新包失败：HTTP %d" % e.code)
-    except urllib.error.URLError as e:
-        raise UpdateError("网络不可用：%s" % (getattr(e, "reason", e),))
-    except Exception as e:
-        raise UpdateError("下载更新包失败：%s" % (e,))
-    if not data:
-        raise UpdateError("更新包为空")
-    return data
+    errors = []
+    for tmpl in ZIP_URLS:
+        url = tmpl.format(repo=repo, branch=branch)
+        try:
+            with _open(url, timeout) as resp:
+                buf = io.BytesIO()
+                total = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise UpdateError("更新包过大（> %d MB），已中止"
+                                          % (max_bytes // 1048576))
+                    buf.write(chunk)
+                data = buf.getvalue()
+            if data:
+                return data
+            errors.append("空响应")
+        except UpdateError:
+            raise
+        except urllib.error.HTTPError as e:
+            errors.append("HTTP %d" % e.code)
+        except urllib.error.URLError as e:
+            errors.append(str(getattr(e, "reason", e)))
+        except Exception as e:
+            errors.append(str(e))
+    raise UpdateError("下载更新包失败：%s" % ("；".join(errors) or "未知原因"))
 
 
 # --------------------------------------------------------------------------- #

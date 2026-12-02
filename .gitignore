@@ -1,0 +1,25 @@
+# ---- 用户数据（绝不入库） ----
+config.json
+
+# ---- 自动更新的备份与临时文件 ----
+_backup_v*/
+_update_applied.json
+*.tmp_update
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---- 本地测试脚本（以 _ 开头的临时文件） ----
+_t_*.py
+_dbg*.py
+_preview_*.py

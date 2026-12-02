@@ -23,3 +23,6 @@ desktop.ini
 _t_*.py
 _dbg*.py
 _preview_*.py
+_bench*.py
+_measure*.py
+_old/

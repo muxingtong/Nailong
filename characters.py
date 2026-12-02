@@ -18,6 +18,8 @@ import os
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import (QColor, QImage, QPainter, QPainterPath, QPen, QPixmap)
 
+import warp
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASSET_DIR = os.path.join(HERE, "assets")
 
@@ -345,7 +347,9 @@ def draw_character(painter, key, mood="idle", blink=0.0, look=0.0, t=0.0,
                    breath=1.0, bob=0.0, squash=0.0, tilt=0.0,
                    stretch=0.0, smile_eyes=0.0, hearts=0.0, yawn=0.0,
                    px_scale=1.0, sleep_sink=0.0,
-                   dx=0.0, roll=0.0, cover_eyes=0.0, dizzy=0.0):
+                   dx=0.0, roll=0.0, cover_eyes=0.0, dizzy=0.0,
+                   head_tilt=0.0, belly=0.0, tail=0.0,
+                   arm_l=0.0, arm_r=0.0, cheek=0.0):
     """
     在设计坐标系（DESIGN_W x DESIGN_H，脚底 y=DESIGN_BASE）中绘制形象。
 
@@ -362,6 +366,14 @@ def draw_character(painter, key, mood="idle", blink=0.0, look=0.0, t=0.0,
     roll       —— 打滚旋转角（度，绕身体中心）
     cover_eyes —— 捂眼睛 0..1（用爪/翅膀挡住眼睛）
     dizzy      —— 晕眩 0..1（眼睛变成转圈圈）
+
+    以下为「网格形变」参数，用来给平面立绘造出关节（见 warp.py）。
+    全部为 0 时直接整图贴图，结果与原图逐像素一致：
+    head_tilt  —— 歪头 -1..1
+    belly      —— 肚子鼓起 / 收回 -1..1
+    tail       —— 尾巴摆动 -1..1
+    arm_l/r    —— 左 / 右前爪挥动 -1..1
+    cheek      —— 脸颊鼓起 0..1
     """
     sprite = get_sprite(key)
     h = sprite.height
@@ -415,7 +427,16 @@ def draw_character(painter, key, mood="idle", blink=0.0, look=0.0, t=0.0,
     painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
     # 用预缩放的立绘贴图：几乎 1:1，边缘不发虚
     pm = get_pixmap(key, px_scale)
-    painter.drawPixmap(rect, pm, QRectF(pm.rect()))
+
+    # 网格形变：只有在真的需要变形时才走网格路径。
+    # 参数全 0 时走下面的整图贴图 —— 那条路径和以前完全一样，
+    # 所以静止状态的像素结果不会有任何改变。
+    field = warp.WarpField(key, head_tilt=head_tilt, belly=belly, tail=tail,
+                           arm_l=arm_l, arm_r=arm_r, cheek=cheek)
+    if field.active():
+        warp.draw_warped(painter, pm, rect, field)
+    else:
+        painter.drawPixmap(rect, pm, QRectF(pm.rect()))
 
     # 眨眼 / 眯眼（盖眼皮）
     close = 0.0

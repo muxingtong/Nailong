@@ -60,6 +60,7 @@ DEFAULT_CONFIG = {
     "affinity": 0,          # 亲密度点数
     "pet_count": 0,         # 累计摸头次数
     "total_seconds": 0,     # 累计陪伴秒数
+    "warp": True,           # 网格形变（关节动画）
     "auto_update": True,    # 后台自动检查更新
     "last_update_check": 0,  # 上次检查更新时间戳（秒）
 }
@@ -697,6 +698,22 @@ class PetWindow(QWidget):
         self.peek_t = 0.0
         self.peek_dir = 1
 
+        # ---- 网格形变（warp.py）：给平面立绘造出「关节」 ----
+        # 目标值由 update_warp() 每帧算，实际值走指数平滑，避免突跳。
+        self.w_head = 0.0            # 歪头 -1..1
+        self.w_belly = 0.0           # 肚子鼓起 -1..1
+        self.w_tail = 0.0            # 尾巴摆动 -1..1
+        self.w_arm_l = 0.0           # 左前爪 -1..1
+        self.w_arm_r = 0.0           # 右前爪 -1..1
+        self.w_cheek = 0.0           # 脸颊鼓起 0..1
+        self.w_head_s = 0.0          # 平滑后的实际值
+        self.w_belly_s = 0.0
+        self.w_tail_s = 0.0
+        self.w_arm_l_s = 0.0
+        self.w_arm_r_s = 0.0
+        self.w_cheek_s = 0.0
+        self.warp_on = self.cfg.get("warp", True)   # 总开关（菜单可关）
+
 
         # ---- 敲键盘反应 ----
         self.key_hit = 0.0
@@ -801,11 +818,167 @@ class PetWindow(QWidget):
         self.update_mouse_awareness(dt)
         self.update_sensors(dt)
         self.update_smoothing(dt)
+        self.update_warp(dt)
 
         if self.bubble.isVisible():
             self.place_bubble()
 
         self.update()
+
+    def update_warp(self, dt):
+        """把当前状态翻译成各「关节」的角度，再平滑到实际值。
+
+        这是让平面立绘看起来有骨骼的关键一步：所有动作都先算成 -1..1 的
+        目标值，再统一做指数平滑，避免情绪切换时关节突跳。
+
+        映射原则：
+          · 呼吸      → 肚子微微起伏（比整体缩放更像在喘气）
+          · 走路      → 身体左右摆、尾巴甩、两只爪子交替前后
+          · 敲键盘    → 两只爪子跟着节奏上下敲
+          · 挠痒      → 整个人扭，尾巴甩得厉害
+          · 晕眩      → 头歪着打转
+          · 害羞/开心 → 脸颊鼓、头微微低
+          · 睡觉      → 全部归零，只留一点呼吸
+        """
+        if not self.warp_on:
+            self.w_head = self.w_belly = self.w_tail = 0.0
+            self.w_arm_l = self.w_arm_r = self.w_cheek = 0.0
+            k = 1.0 - math.exp(-10.0 * dt)
+            self.w_head_s += (0.0 - self.w_head_s) * k
+            self.w_belly_s += (0.0 - self.w_belly_s) * k
+            self.w_tail_s += (0.0 - self.w_tail_s) * k
+            self.w_arm_l_s += (0.0 - self.w_arm_l_s) * k
+            self.w_arm_r_s += (0.0 - self.w_arm_r_s) * k
+            self.w_cheek_s += (0.0 - self.w_cheek_s) * k
+            return
+
+        t = self.t
+        head = 0.0
+        belly = 0.0
+        tail = 0.0
+        arm_l = 0.0
+        arm_r = 0.0
+        cheek = 0.0
+
+        # ---- 呼吸：肚子轻轻起伏（负=吸气时略收，正=呼气时略鼓）----
+        breath_phase = math.sin(t * 2.05 * math.pi)
+        belly += breath_phase * 0.20
+
+        # ---- 走路：身体左右摆，尾巴甩，爪子交替 ----
+        if self.mood == "walk" and self.on_ground and not self.dragging:
+            ph = self.walk_phase
+            head += math.sin(ph) * 0.16
+            tail += math.sin(ph * 0.5 + 0.6) * 0.55
+            arm_l += math.sin(ph) * 0.45
+            arm_r += math.sin(ph + math.pi) * 0.45
+            belly += math.sin(ph * 2.0) * 0.12
+
+        # ---- 开心：轻微点头 + 尾巴摇得欢 ----
+        elif self.mood == "happy":
+            head += math.sin(t * 7.5) * 0.22
+            tail += math.sin(t * 9.0) * 0.75
+            arm_l += math.sin(t * 9.0) * 0.35
+            arm_r += math.sin(t * 9.0 + 1.2) * 0.35
+            cheek += 0.45
+
+        # ---- 吃东西：头一点一点，肚子鼓 ----
+        elif self.mood == "eat":
+            head += math.sin(t * 10.0) * 0.18
+            belly += 0.25
+            cheek += 0.35
+
+        # ---- 睡觉：几乎不动，只留极轻的呼吸 ----
+        elif self.mood == "sleep":
+            belly = breath_phase * 0.10
+            head = -0.05
+            tail = 0.0
+
+        # ---- 敲键盘：两只爪子跟着节奏敲 ----
+        if self.key_heat > 0.02:
+            hit = self.key_hit
+            arm_l -= hit * 0.85
+            arm_r -= hit * 0.85
+            head += hit * 0.10
+            belly += hit * 0.10
+
+        # ---- 挠痒：扭得厉害，尾巴乱甩 ----
+        if self.tickle_heat > 0.02:
+            h = self.tickle_heat
+            head += math.sin(t * 24.0) * 0.30 * h
+            tail += math.sin(t * 31.0) * 0.85 * h
+            belly += math.sin(t * 19.0) * 0.18 * h
+            arm_l += math.sin(t * 27.0) * 0.40 * h
+            arm_r -= math.sin(t * 27.0) * 0.40 * h
+
+        # ---- 晕眩：头歪着打转 ----
+        if self.dizzy > 0.02:
+            d = self.dizzy
+            head += math.sin(t * 5.2) * 0.55 * d
+            tail += math.sin(t * 4.1) * 0.35 * d
+            belly -= 0.12 * d
+
+        # ---- 抓痒：局部抖 ----
+        if self.scratch > 0.02:
+            arm_r -= self.scratch * 0.75
+            arm_l += math.sin(t * 40.0) * 0.15 * self.scratch
+
+        # ---- 伸懒腰：肚子先收再鼓，头后仰 ----
+        if self.stretch > 0.02:
+            belly -= self.stretch * 0.30
+            head -= self.stretch * 0.35
+            arm_l -= self.stretch * 0.55
+            arm_r -= self.stretch * 0.55
+
+        # ---- 打哈欠：肚子鼓起（深吸气），头仰 ----
+        if self.yawn > 0.02:
+            belly += self.yawn * 0.40
+            head -= self.yawn * 0.40
+
+        # ---- 害羞（悬停很久）：脸颊鼓 + 低头 ----
+        if self.hover > 0.55:
+            cheek += (self.hover - 0.55) / 0.45 * 0.85
+            head += 0.18 * (self.hover - 0.55) / 0.45
+
+        # ---- 眯眼笑：脸颊鼓 ----
+        if self.smile > 0.02:
+            cheek += self.smile * 0.55
+
+        # ---- 被拎起来悬挂：四肢下垂挣扎 ----
+        if self.hang > 0.02:
+            h = self.hang
+            arm_l -= math.sin(t * 6.0) * 0.55 * h
+            arm_r -= math.sin(t * 6.0 + 0.8) * 0.55 * h
+            tail -= math.sin(t * 7.0) * 0.40 * h
+
+        # ---- 甩出去：四肢张开 ----
+        if self.throw_flash > 0.02:
+            f = self.throw_flash
+            arm_l -= 0.7 * f
+            arm_r -= 0.7 * f
+            head -= 0.25 * f
+            tail += 0.5 * f
+
+        # ---- 躲闪：整个人往后缩 ----
+        if self.flinch > 0.02:
+            head += self.flinch_dir * 0.25 * self.flinch
+            belly -= 0.2 * self.flinch
+
+        # 限幅，防止叠加过头
+        def _c(v, lim=1.0):
+            return -lim if v < -lim else (lim if v > lim else v)
+
+        head, belly = _c(head), _c(belly)
+        tail, arm_l, arm_r = _c(tail), _c(arm_l), _c(arm_r)
+        cheek = 0.0 if cheek < 0.0 else (1.0 if cheek > 1.0 else cheek)
+
+        # 平滑（时间常数随帧长自适应）
+        k = 1.0 - math.exp(-16.0 * dt)
+        self.w_head_s += (head - self.w_head_s) * k
+        self.w_belly_s += (belly - self.w_belly_s) * k
+        self.w_tail_s += (tail - self.w_tail_s) * k
+        self.w_arm_l_s += (arm_l - self.w_arm_l_s) * k
+        self.w_arm_r_s += (arm_r - self.w_arm_r_s) * k
+        self.w_cheek_s += (cheek - self.w_cheek_s) * k
 
     def update_smoothing(self, dt):
         """把所有会“突跳”的动画量做二阶或指数平滑。
@@ -1565,7 +1738,13 @@ class PetWindow(QWidget):
                           sleep_sink=self.sleep_sink,
                           dx=dx, roll=self.roll,
                           cover_eyes=self.cover_eyes,
-                          dizzy=self.dizzy)
+                          dizzy=self.dizzy,
+                          head_tilt=self.w_head_s,
+                          belly=self.w_belly_s,
+                          tail=self.w_tail_s,
+                          arm_l=self.w_arm_l_s,
+                          arm_r=self.w_arm_r_s,
+                          cheek=self.w_cheek_s)
 
 
         if self.hover > 0.02:
@@ -2191,6 +2370,11 @@ class PetWindow(QWidget):
         keys.triggered.connect(self.toggle_react_keys)
         beh.addAction(keys)
 
+        warp_act = QAction("关节形变", beh, checkable=True)
+        warp_act.setChecked(self.cfg.get("warp", True))
+        warp_act.triggered.connect(self.toggle_warp)
+        beh.addAction(warp_act)
+
         sit = QAction("久坐提醒", beh, checkable=True)
         sit.setChecked(self.cfg.get("sit_reminder", True))
         sit.triggered.connect(self.toggle_sit_reminder)
@@ -2426,6 +2610,17 @@ class PetWindow(QWidget):
             self.prompt_update(APP_VERSION, self.remote_version)
         else:
             self.show_update_dialog()
+
+    def toggle_warp(self, checked):
+        """开关网格形变。关掉后回到「整张图整体动」，省一点 CPU。"""
+        self.warp_on = bool(checked)
+        self.cfg["warp"] = self.warp_on
+        self.save_config()
+        if not self.warp_on:
+            # 立刻归零，避免关掉的瞬间还残留变形
+            self.w_head_s = self.w_belly_s = self.w_tail_s = 0.0
+            self.w_arm_l_s = self.w_arm_r_s = self.w_cheek_s = 0.0
+        self.say("关节动画已开启" if self.warp_on else "关节动画已关闭", 1800)
 
     def save_config(self):
         try:
